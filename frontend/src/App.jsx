@@ -3,7 +3,8 @@ import io from 'socket.io-client';
 import axios from 'axios';
 
 const BACKEND = import.meta.env.VITE_BACKEND_URL || 'http://localhost:3001';
-const socket = io(BACKEND);
+// The token is read on every (re)connect, so a dropped socket signs itself back in
+const socket = io(BACKEND, { autoConnect: false, auth: (cb) => cb({ token: localStorage.getItem('token') }) });
 
 function cardLabel(card) {
   if (!card || card.hidden) return '?';
@@ -41,15 +42,25 @@ export default function App() {
   const [analysis, setAnalysis] = useState(null);
   const [stats, setStats] = useState(null);
   const [suggestedColor, setSuggestedColor] = useState('red');
+  const [online, setOnline] = useState(false);
+
+  const clearGame = () => {
+    setGameState(null); setGameId(null); setInLobby(false); setLobbyCodeState(''); setColorPick(null);
+  };
 
   useEffect(() => {
-    if (token) {
-      socket.emit('auth', { token });
-    }
-    socket.on('authed', (d) => {
-      if (d.ok) setUser({ name: d.name });
+    if (!token) return;
+    socket.on('connect', () => { setOnline(true); setError(''); });
+    socket.on('disconnect', () => setOnline(false));
+    socket.on('connect_error', (e) => {
+      setOnline(false);
+      if (e.message === 'unauthorized') logout();
     });
+    socket.on('authed', (d) => setUser({ id: d.id, name: d.name }));
+    socket.on('noSession', clearGame);
+    socket.on('gameAbandoned', (d) => { clearGame(); setError(d.msg); });
     socket.on('lobbyCreated', (d) => {
+      setError('');
       setLobbyCodeState(d.code);
       setLobbyPlayers(d.players);
       setInLobby(true);
@@ -60,18 +71,22 @@ export default function App() {
       setInLobby(true);
     });
     socket.on('gameStart', (d) => {
+      setError('');
+      setColorPick(null);
       setGameId(d.gameId);
       setLobbyCodeState(d.code);
       setGameState(d.state);
       setInLobby(false);
     });
     socket.on('stateUpdate', (d) => {
+      setError('');
       setGameState(d.state);
     });
     socket.on('error', (d) => setError(d.msg));
+    socket.connect();
     return () => {
-      socket.off('authed'); socket.off('lobbyCreated'); socket.off('lobbyUpdate');
-      socket.off('gameStart'); socket.off('stateUpdate'); socket.off('error');
+      socket.removeAllListeners();
+      socket.disconnect();
     };
   }, [token]);
 
@@ -94,19 +109,17 @@ export default function App() {
       const r = await axios.post(`${BACKEND}${url}`, { username, password });
       localStorage.setItem('token', r.data.token);
       setToken(r.data.token);
-      setUser({ name: r.data.username });
-      socket.emit('auth', { token: r.data.token });
     } catch (e) {
       setAuthErr(e.response?.data?.msg || 'error');
     }
   };
 
   const createLobby = () => {
-    socket.emit('createLobby', { name: user ? user.name : 'Guest' });
+    socket.emit('createLobby');
   };
   const joinLobby = () => {
     if (!joinCode) return;
-    socket.emit('joinLobby', { code: joinCode.toUpperCase(), name: user ? user.name : 'Guest' });
+    socket.emit('joinLobby', { code: joinCode.trim().toUpperCase() });
   };
   const startGame = () => {
     socket.emit('startGame', { code: lobbyCodeState });
@@ -127,18 +140,11 @@ export default function App() {
   };
   const draw = () => socket.emit('drawCard', { gameId });
 
-  const myId = () => {
-    // find self by name match
-    if (user) {
-      const p = gameState?.players?.find(p => p.name === user.name);
-      if (p) return p.id;
-    }
-    return socket.id;
-  };
+  const myId = () => user?.id;
 
   const logout = () => {
     localStorage.removeItem('token');
-    setToken(null); setUser(null); setGameState(null); setInLobby(false);
+    setToken(null); setUser(null); clearGame();
   };
 
   // Auth screen
@@ -157,7 +163,7 @@ export default function App() {
           </div>
           <button className="btn" onClick={() => doAuth(authMode)}>{authMode}</button>
           {authErr && <div className="error">{authErr}</div>}
-          <div style={{ marginTop: 20, fontSize: 12, opacity: 0.7 }}>You can also play as Guest by creating a lobby without login.</div>
+          {token && <div>Connecting… (a sleeping server can take about a minute)</div>}
         </div>
       </div>
     );
@@ -173,11 +179,12 @@ export default function App() {
     return (
       <div className="app">
         <h1>UNO</h1>
+        {!online && <div className="error">Reconnecting…</div>}
         {error && <div className="error">{error}</div>}
         <div className="players">
           {gameState.players.map((p, i) => (
             <div key={p.id} className={`player ${i === gameState.currentPlayerIndex ? 'active' : ''}`}>
-              {p.name} ({p.handCount}) {p.id === me ? '(you)' : ''}
+              {p.name} ({p.handCount}) {p.id === me ? '(you)' : ''} {p.connected === false ? '(offline)' : ''}
             </div>
           ))}
         </div>
@@ -192,7 +199,7 @@ export default function App() {
             <div className="modal">
               <div className="modal-box">
                 <h2>{gameState.players.find(p => p.id === gameState.winner)?.name} wins!</h2>
-                <button className="btn" onClick={() => { setGameState(null); setGameId(null); }}>Back to Lobby</button>
+                <button className="btn" onClick={() => { socket.emit('leaveLobby'); clearGame(); }}>Back to Lobby</button>
               </div>
             </div>
           )}
@@ -207,6 +214,7 @@ export default function App() {
         <div className="center" style={{ marginTop: 12 }}>
           {isMyTurn && <button className="btn" onClick={draw}>Draw</button>}
           {!isMyTurn && <span>Waiting for turn...</span>}
+          <button className="btn secondary" onClick={() => { socket.emit('leaveLobby'); clearGame(); }}>Quit game</button>
         </div>
         {colorPick !== null && (
           <div className="modal">
@@ -230,13 +238,14 @@ export default function App() {
     return (
       <div className="app">
         <h1>Lobby {lobbyCodeState}</h1>
+        {!online && <div className="error">Reconnecting…</div>}
         {error && <div className="error">{error}</div>}
         <div className="players">
-          {lobbyPlayers.map(p => <div key={p.id} className="player">{p.name}</div>)}
+          {lobbyPlayers.map(p => <div key={p.id} className="player">{p.name} {p.connected === false ? '(offline)' : ''}</div>)}
         </div>
         <div className="center">
           <button className="btn" onClick={startGame}>Start Game</button>
-          <button className="btn secondary" onClick={() => { setInLobby(false); setLobbyCodeState(''); }}>Leave</button>
+          <button className="btn secondary" onClick={() => { socket.emit('leaveLobby'); clearGame(); }}>Leave</button>
         </div>
       </div>
     );
@@ -250,7 +259,8 @@ export default function App() {
         <span>{user.name}</span>
         <button className="btn secondary" onClick={logout}>Logout</button>
       </div>
-      {error && <div className="error">{error}</div>}
+      {!online && <div className="error">Reconnecting…</div>}
+        {error && <div className="error">{error}</div>}
       <div className="lobby">
         <button className="btn" onClick={createLobby}>Create Lobby</button>
         <div>

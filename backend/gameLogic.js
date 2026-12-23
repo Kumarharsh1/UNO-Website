@@ -56,7 +56,9 @@ function initGame(players) {
     }
   }
   let first;
-  do { first = deck.pop(); } while (first.value === 'wild_draw4');
+  // Start on a number card: a wild on top with no chosen colour would block every coloured card
+  while (deck[deck.length - 1].type !== 'number') deck.unshift(deck.pop());
+  first = deck.pop();
   const discard = [first];
   return {
     players: players.map(p => ({ id: p.id, name: p.name, handCount: 7 })),
@@ -91,10 +93,13 @@ function applyCard(state, playerId, cardIndex, chosenColor) {
   const idx = state.players.findIndex(p => p.id === playerId);
   if (idx !== state.currentPlayerIndex) return { ok: false, msg: 'not your turn' };
   const hand = state.hands[playerId];
-  if (cardIndex < 0 || cardIndex >= hand.length) return { ok: false, msg: 'bad card index' };
+  if (state.status !== 'playing') return { ok: false, msg: 'game is over' };
+  if (!Number.isInteger(cardIndex) || cardIndex < 0 || cardIndex >= hand.length) return { ok: false, msg: 'bad card index' };
   const card = hand[cardIndex];
   const top = state.discard[state.discard.length - 1];
   if (!canPlay(card, top, state.chosenColor)) return { ok: false, msg: 'cannot play this card' };
+
+  if (card.type === 'wild' && !COLORS.includes(chosenColor)) return { ok: false, msg: 'pick a color' };
 
   hand.splice(cardIndex, 1);
   state.discard.push(card);
@@ -116,9 +121,9 @@ function applyCard(state, playerId, cardIndex, chosenColor) {
     }
     skipNext = true;
   } else if (card.value === 'wild') {
-    state.chosenColor = chosenColor || 'red';
+    state.chosenColor = chosenColor;
   } else if (card.value === 'wild_draw4') {
-    state.chosenColor = chosenColor || 'red';
+    state.chosenColor = chosenColor;
     const targetIdx = nextIndex(state);
     const target = state.players[targetIdx];
     for (let i = 0; i < 4; i++) {
@@ -148,6 +153,7 @@ function applyCard(state, playerId, cardIndex, chosenColor) {
 
 function drawCard(state, playerId) {
   const idx = state.players.findIndex(p => p.id === playerId);
+  if (state.status !== 'playing') return { ok: false, msg: 'game is over' };
   if (idx !== state.currentPlayerIndex) return { ok: false, msg: 'not your turn' };
   if (state.deck.length === 0) reshuffle(state);
   if (state.deck.length === 0) return { ok: false, msg: 'no cards' };

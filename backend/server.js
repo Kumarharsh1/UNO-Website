@@ -12,22 +12,31 @@ const Game = require('./models/Game');
 
 dotenv.config();
 
+// Browsers send the origin without a trailing slash
+const ORIGIN = (process.env.CLIENT_ORIGIN || '*').replace(/\/+$/, '');
+if (process.env.NODE_ENV === 'production' && !process.env.JWT_SECRET) {
+  throw new Error('JWT_SECRET must be set in production');
+}
+const JWT_SECRET = process.env.JWT_SECRET || 'secret';
+// How long a dropped player has before their turn is played (or their lobby seat freed)
+const GRACE_MS = Number(process.env.RECONNECT_GRACE_MS) || 60000;
+const IDLE_MS = 10 * 60000; // delete a game nobody is connected to
+
 const app = express();
 const server = http.createServer(app);
 const io = new Server(server, {
-  cors: { origin: process.env.CLIENT_ORIGIN || '*', methods: ['GET','POST'] }
+  cors: { origin: ORIGIN, methods: ['GET','POST'] }
 });
 
-app.use(cors({ origin: process.env.CLIENT_ORIGIN || '*' }));
+app.use(cors({ origin: ORIGIN }));
 app.use(express.json());
 
 const PORT = process.env.PORT || 3001;
 const MONGO_URI = process.env.MONGO_URI || 'mongodb://localhost:27017/uno_game';
 
-// In-memory state for active games & lobbies
-const lobbies = {}; // code -> { players: [{id,name,socketId}], started: bool, gameId }
+// In-memory state for active games & lobbies (lost if the server restarts)
+const lobbies = {}; // code -> { players: [{id,name,socketId,timer}], started: bool, gameId, idleTimer }
 const games = {};   // gameId -> state
-const socketToUser = {}; // socketId -> { userId, name }
 
 // Mongo connect (optional - app still runs if unavailable)
 mongoose.connect(MONGO_URI).then(() => console.log('Mongo connected')).catch(e => console.log('Mongo unavailable:', e.message));
@@ -36,12 +45,12 @@ mongoose.connect(MONGO_URI).then(() => console.log('Mongo connected')).catch(e =
 app.post('/api/register', async (req, res) => {
   try {
     const { username, password } = req.body;
-    if (!username || !password) return res.status(400).json({ msg: 'missing fields' });
+    if (typeof username !== 'string' || typeof password !== 'string' || !username || !password) return res.status(400).json({ msg: 'missing fields' });
     const exists = await User.findOne({ username });
     if (exists) return res.status(400).json({ msg: 'username taken' });
     const hash = await bcrypt.hash(password, 10);
     const user = await User.create({ username, passwordHash: hash });
-    const token = jwt.sign({ id: user._id, username }, process.env.JWT_SECRET || 'secret');
+    const token = jwt.sign({ id: user._id, username }, JWT_SECRET);
     res.json({ token, username, id: user._id });
   } catch (e) {
     res.status(500).json({ msg: e.message });
@@ -51,11 +60,12 @@ app.post('/api/register', async (req, res) => {
 app.post('/api/login', async (req, res) => {
   try {
     const { username, password } = req.body;
+    if (typeof username !== 'string' || typeof password !== 'string') return res.status(400).json({ msg: 'missing fields' });
     const user = await User.findOne({ username });
     if (!user) return res.status(400).json({ msg: 'no user' });
     const ok = await bcrypt.compare(password, user.passwordHash);
     if (!ok) return res.status(400).json({ msg: 'bad password' });
-    const token = jwt.sign({ id: user._id, username }, process.env.JWT_SECRET || 'secret');
+    const token = jwt.sign({ id: user._id, username }, JWT_SECRET);
     res.json({ token, username, id: user._id, stats: user.stats });
   } catch (e) {
     res.status(500).json({ msg: e.message });
@@ -139,101 +149,190 @@ app.get('/api/suggest/:username', async (req, res) => {
 });
 
 // ---------- Socket.io ----------
-io.on('connection', (socket) => {
-  socket.on('auth', (data) => {
-    try {
-      const decoded = jwt.verify(data.token, process.env.JWT_SECRET || 'secret');
-      socketToUser[socket.id] = { userId: decoded.id, name: decoded.username };
-      socket.emit('authed', { ok: true, name: decoded.username });
-    } catch (e) {
-      socket.emit('authed', { ok: false });
-    }
-  });
-
-  socket.on('createLobby', ({ name }) => {
-    const code = Math.random().toString(36).substring(2, 8).toUpperCase();
-    const user = socketToUser[socket.id] || { userId: socket.id, name: name || 'Guest' };
-    lobbies[code] = { players: [{ id: user.userId, name: user.name, socketId: socket.id }], started: false };
-    socket.join(code);
-    socket.emit('lobbyCreated', { code, players: lobbies[code].players.map(p => ({ id: p.id, name: p.name })) });
-  });
-
-  socket.on('joinLobby', ({ code, name }) => {
-    const lobby = lobbies[code];
-    if (!lobby) { socket.emit('error', { msg: 'lobby not found' }); return; }
-    if (lobby.started) { socket.emit('error', { msg: 'game already started' }); return; }
-    if (lobby.players.length >= 4) { socket.emit('error', { msg: 'lobby full' }); return; }
-    const user = socketToUser[socket.id] || { userId: socket.id, name: name || 'Guest' };
-    if (lobby.players.find(p => p.id === user.userId)) { socket.emit('error', { msg: 'already in lobby' }); return; }
-    lobby.players.push({ id: user.userId, name: user.name, socketId: socket.id });
-    socket.join(code);
-    const list = lobby.players.map(p => ({ id: p.id, name: p.name }));
-    io.to(code).emit('lobbyUpdate', { code, players: list });
-  });
-
-  socket.on('startGame', ({ code }) => {
-    const lobby = lobbies[code];
-    if (!lobby) return;
-    if (lobby.players.length < 2) { socket.emit('error', { msg: 'need at least 2 players' }); return; }
-    if (lobby.started) return;
-    lobby.started = true;
-    const gameId = 'g_' + Date.now();
-    lobby.gameId = gameId;
-    const players = lobby.players.map(p => ({ id: p.id, name: p.name }));
-    const state = initGame(players);
-    games[gameId] = state;
-    // send private state to each player
-    for (const p of lobby.players) {
-      const ps = publicState(state, p.id);
-      io.to(p.socketId).emit('gameStart', { gameId, code, state: ps });
-    }
-  });
-
-  socket.on('playCard', ({ gameId, cardIndex, chosenColor }) => {
-    const state = games[gameId];
-    if (!state) return;
-    const user = socketToUser[socket.id];
-    const playerId = user ? user.userId : socket.id;
-    const res = applyCard(state, playerId, cardIndex, chosenColor);
-    if (!res.ok) { socket.emit('error', { msg: res.msg }); return; }
-    // learn: update user prefs
-    updateUserPrefs(playerId, res, state);
-    // broadcast per-player state
-    broadcastState(gameId);
-    if (res.win) {
-      handleWin(gameId, playerId, state);
-    }
-  });
-
-  socket.on('drawCard', ({ gameId }) => {
-    const state = games[gameId];
-    if (!state) return;
-    const user = socketToUser[socket.id];
-    const playerId = user ? user.userId : socket.id;
-    const res = drawCard(state, playerId);
-    if (!res.ok) { socket.emit('error', { msg: res.msg }); return; }
-    broadcastState(gameId);
-  });
-
-  socket.on('disconnect', () => {
-    delete socketToUser[socket.id];
-  });
+// Players are identified by their account, never by socket id, so a new socket can take over a seat.
+io.use((socket, next) => {
+  try {
+    const decoded = jwt.verify(socket.handshake.auth.token, JWT_SECRET);
+    socket.data.user = { id: String(decoded.id), name: decoded.username };
+    next();
+  } catch (e) {
+    next(new Error('unauthorized'));
+  }
 });
 
-function broadcastState(gameId) {
-  const state = games[gameId];
-  if (!state) return;
-  // find lobby players
-  let lobby = null;
-  for (const code in lobbies) {
-    if (lobbies[code].gameId === gameId) { lobby = lobbies[code]; break; }
-  }
-  const targets = lobby ? lobby.players : [];
-  for (const p of targets) {
+const findLobby = (userId) => Object.keys(lobbies).find(code => lobbies[code].players.some(p => p.id === userId));
+const playerList = (lobby) => lobby.players.map(p => ({ id: p.id, name: p.name, connected: !!p.socketId }));
+
+function sendLobby(code) {
+  const lobby = lobbies[code];
+  io.to(code).emit('lobbyUpdate', { code, players: playerList(lobby) });
+}
+
+function sendGame(code, event = 'stateUpdate') {
+  const lobby = lobbies[code];
+  const state = games[lobby.gameId];
+  const online = new Set(lobby.players.filter(p => p.socketId).map(p => p.id));
+  for (const p of lobby.players) {
+    if (!p.socketId) continue;
     const ps = publicState(state, p.id);
-    io.to(p.socketId).emit('stateUpdate', { gameId, state: ps });
+    ps.players = ps.players.map(x => ({ ...x, connected: online.has(x.id) }));
+    io.to(p.socketId).emit(event, { gameId: lobby.gameId, code, state: ps });
   }
 }
+
+function deleteLobby(code) {
+  const lobby = lobbies[code];
+  if (!lobby) return;
+  lobby.players.forEach(p => clearTimeout(p.timer));
+  clearTimeout(lobby.idleTimer);
+  delete games[lobby.gameId];
+  delete lobbies[code];
+}
+
+// Draw for a disconnected player whose turn it is, so the others are not stuck
+function scheduleSkip(code) {
+  const lobby = lobbies[code];
+  const state = lobby && games[lobby.gameId];
+  if (!state || state.status !== 'playing') return;
+  const current = lobby.players.find(p => p.id === state.players[state.currentPlayerIndex].id);
+  if (!current || current.socketId || current.timer) return;
+  if (!lobby.players.some(p => p.socketId)) return;
+  current.timer = setTimeout(() => {
+    current.timer = null;
+    if (drawCard(state, current.id).ok) sendGame(code);
+    scheduleSkip(code);
+  }, GRACE_MS);
+}
+
+function removeFromLobby(code, userId) {
+  const lobby = lobbies[code];
+  const player = lobby.players.find(p => p.id === userId);
+  clearTimeout(player.timer);
+  lobby.players = lobby.players.filter(p => p !== player);
+  if (lobby.players.length === 0) deleteLobby(code);
+  else sendLobby(code);
+}
+
+// Explicit leave. Leaving a game in progress ends it, since a hand cannot be removed mid-game.
+function leave(userId) {
+  const code = findLobby(userId);
+  if (!code) return;
+  const lobby = lobbies[code];
+  const player = lobby.players.find(p => p.id === userId);
+  if (player.socketId) io.sockets.sockets.get(player.socketId)?.leave(code);
+  if (!lobby.started) return removeFromLobby(code, userId);
+  if (games[lobby.gameId].status === 'playing') {
+    io.to(code).emit('gameAbandoned', { msg: `${player.name} left the game` });
+    return deleteLobby(code);
+  }
+  lobby.players = lobby.players.filter(p => p !== player);
+  if (lobby.players.length === 0) deleteLobby(code);
+}
+
+function resume(socket) {
+  const code = findLobby(socket.data.user.id);
+  if (!code) return socket.emit('noSession');
+  const lobby = lobbies[code];
+  const player = lobby.players.find(p => p.id === socket.data.user.id);
+  clearTimeout(player.timer);
+  clearTimeout(lobby.idleTimer);
+  player.timer = null;
+  player.socketId = socket.id; // the newest tab wins
+  socket.join(code);
+  if (lobby.started) {
+    sendGame(code, 'gameStart');
+    scheduleSkip(code);
+  } else {
+    sendLobby(code);
+  }
+}
+
+io.on('connection', (socket) => {
+  const { id: userId, name } = socket.data.user;
+  socket.emit('authed', { id: userId, name });
+  resume(socket);
+
+  const on = (event, fn) => socket.on(event, (data) => fn(data || {}));
+  const fail = (msg) => socket.emit('error', { msg });
+  // Only the socket that currently holds the seat may act
+  const seat = (code) => lobbies[code]?.players.find(p => p.id === userId && p.socketId === socket.id);
+
+  on('createLobby', () => {
+    leave(userId);
+    let code;
+    do { code = Math.random().toString(36).substring(2, 8).toUpperCase(); } while (lobbies[code]);
+    lobbies[code] = { players: [{ id: userId, name, socketId: socket.id }], started: false };
+    socket.join(code);
+    socket.emit('lobbyCreated', { code, players: playerList(lobbies[code]) });
+  });
+
+  on('joinLobby', ({ code }) => {
+    const lobby = Object.hasOwn(lobbies, code) ? lobbies[code] : null;
+    if (!lobby) return fail('lobby not found');
+    if (lobby.players.some(p => p.id === userId)) return resume(socket);
+    if (lobby.started) return fail('game already started');
+    if (lobby.players.length >= 4) return fail('lobby full');
+    leave(userId);
+    lobby.players.push({ id: userId, name, socketId: socket.id });
+    socket.join(code);
+    sendLobby(code);
+  });
+
+  on('leaveLobby', () => leave(userId));
+
+  on('startGame', ({ code }) => {
+    if (!seat(code)) return;
+    const lobby = lobbies[code];
+    if (lobby.started) return;
+    if (lobby.players.filter(p => p.socketId).length < 2) return fail('need at least 2 players');
+    lobby.players.filter(p => !p.socketId).forEach(p => clearTimeout(p.timer));
+    lobby.players = lobby.players.filter(p => p.socketId);
+    lobby.started = true;
+    lobby.gameId = 'g_' + code + '_' + Date.now();
+    games[lobby.gameId] = initGame(lobby.players.map(p => ({ id: p.id, name: p.name })));
+    sendGame(code, 'gameStart');
+  });
+
+  const move = (gameId, apply) => {
+    const code = findLobby(userId);
+    if (!code || !seat(code) || !lobbies[code].started || lobbies[code].gameId !== gameId) return fail('game not found');
+    const state = games[gameId];
+    const res = apply(state);
+    if (!res.ok) return fail(res.msg);
+    sendGame(code);
+    scheduleSkip(code);
+    return res;
+  };
+
+  on('playCard', ({ gameId, cardIndex, chosenColor }) => {
+    const res = move(gameId, state => applyCard(state, userId, cardIndex, chosenColor));
+    if (!res) return;
+    updateUserPrefs(userId, res, games[gameId]);
+    if (res.win) handleWin(gameId, userId, games[gameId]);
+  });
+
+  on('drawCard', ({ gameId }) => { move(gameId, state => drawCard(state, userId)); });
+
+  socket.on('disconnect', () => {
+    const code = findLobby(userId);
+    if (!code || !seat(code)) return; // another tab already took over
+    const lobby = lobbies[code];
+    const player = lobby.players.find(p => p.id === userId);
+    player.socketId = null;
+    if (!lobby.started) {
+      player.timer = setTimeout(() => removeFromLobby(code, userId), GRACE_MS);
+      sendLobby(code);
+      return;
+    }
+    if (!lobby.players.some(p => p.socketId)) {
+      lobby.players.forEach(p => { clearTimeout(p.timer); p.timer = null; });
+      lobby.idleTimer = setTimeout(() => deleteLobby(code), IDLE_MS);
+      return;
+    }
+    sendGame(code);
+    scheduleSkip(code);
+  });
+});
 
 async function updateUserPrefs(playerId, res, state) {
   try {
