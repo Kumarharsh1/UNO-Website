@@ -62,6 +62,47 @@ app.post('/api/login', async (req, res) => {
   }
 });
 
+// Data-science endpoints
+app.get('/api/analysis', async (req, res) => {
+  // Try to read precomputed simulation results
+  const fs = require('fs');
+  const path = require('path');
+  const candidates = [
+    path.join(__dirname, '..', 'datascience', 'results.json'),
+    path.join(process.cwd(), 'datascience', 'results.json'),
+  ];
+  for (const c of candidates) {
+    try {
+      if (fs.existsSync(c)) {
+        return res.json(JSON.parse(fs.readFileSync(c, 'utf8')));
+      }
+    } catch (e) {}
+  }
+  // Fallback: aggregate from stored games
+  try {
+    const games = await Game.find().limit(500);
+    const total = games.length;
+    const winCounts = {};
+    for (const g of games) {
+      if (g.winnerId) winCounts[g.winnerId] = (winCounts[g.winnerId] || 0) + 1;
+    }
+    res.json({ totalGames: total, winCounts, note: 'live aggregate (no simulation file)' });
+  } catch (e) {
+    res.json({ totalGames: 0, note: 'no data' });
+  }
+});
+
+app.get('/api/stats', async (req, res) => {
+  try {
+    const totalGames = await Game.countDocuments();
+    const totalUsers = await User.countDocuments();
+    const agg = await Game.aggregate([{ $group: { _id: null, avgMoves: { $avg: '$moves' } } }]);
+    res.json({ totalGames, totalUsers, avgMoves: agg[0]?.avgMoves || 0 });
+  } catch (e) {
+    res.json({ totalGames: 0, totalUsers: 0, avgMoves: 0 });
+  }
+});
+
 app.get('/api/leaderboard', async (req, res) => {
   try {
     const users = await User.find().sort({ 'stats.gamesWon': -1 }).limit(20);

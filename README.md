@@ -30,3 +30,24 @@ Set `VITE_BACKEND_URL` in frontend to point at backend.
 ## Deploy
 - Backend: Render (set MONGO_URI, JWT_SECRET, CLIENT_ORIGIN env vars)
 - Frontend: Netlify (set VITE_BACKEND_URL to backend URL)
+
+## Data Science / ML
+
+The `datascience/` folder turns UNO into a simulation + ML project:
+
+- `uno_env.py` — Python UNO environment (multi-player, gym-style).
+- `agents.py` — RandomAgent, HeuristicAgent, QLearningAgent (tabular Q-learning).
+- `simulate.py` — Monte Carlo simulation of win rates and game length.
+- `train.py` — Train the Q-learning agent.
+- `analysis.py` — Statistics + plots (game length distributions).
+
+Run:
+```
+cd datascience
+pip install -r requirements.txt
+python simulate.py
+python train.py
+python analysis.py
+```
+
+Results are written to `datascience/results.json` and served by the backend at `/api/analysis`.

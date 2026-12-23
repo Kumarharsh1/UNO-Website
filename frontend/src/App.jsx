@@ -38,6 +38,8 @@ export default function App() {
   const [error, setError] = useState('');
   const [colorPick, setColorPick] = useState(null); // pending card index needing color
   const [leaderboard, setLeaderboard] = useState([]);
+  const [analysis, setAnalysis] = useState(null);
+  const [stats, setStats] = useState(null);
   const [suggestedColor, setSuggestedColor] = useState('red');
 
   useEffect(() => {
@@ -75,6 +77,8 @@ export default function App() {
 
   useEffect(() => {
     axios.get(`${BACKEND}/api/leaderboard`).then(r => setLeaderboard(r.data)).catch(() => {});
+    axios.get(`${BACKEND}/api/analysis`).then(r => setAnalysis(r.data)).catch(() => {});
+    axios.get(`${BACKEND}/api/stats`).then(r => setStats(r.data)).catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -260,6 +264,17 @@ export default function App() {
           <div key={i} className="player">{i+1}. {u.username} — {u.gamesWon} wins / {u.gamesPlayed} games</div>
         ))}
       </div>
+      <h2 style={{ marginTop: 24 }}>Data Science (UNO Simulation)</h2>
+      {stats && <div className="player">Games played: {stats.totalGames} | Users: {stats.totalUsers} | Avg moves: {Number(stats.avgMoves).toFixed(1)}</div>}
+      {analysis && analysis.players_4 && (
+        <div className="player">Sim 4 players win rates: {analysis.players_4.win_rates.map(w => (w*100).toFixed(1)+'%').join(', ')} | avg length {analysis.players_4.avg_length.toFixed(1)} moves</div>
+      )}
+      {analysis && analysis.players_3 && (
+        <div className="player">Sim 3 players win rates: {analysis.players_3.win_rates.map(w => (w*100).toFixed(1)+'%').join(', ')} | avg length {analysis.players_3.avg_length.toFixed(1)} moves</div>
+      )}
+      {analysis && analysis.players_2 && (
+        <div className="player">Sim 2 players win rates: {analysis.players_2.win_rates.map(w => (w*100).toFixed(1)+'%').join(', ')} | avg length {analysis.players_2.avg_length.toFixed(1)} moves</div>
+      )}
     </div>
   );
 }

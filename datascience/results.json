@@ -1,0 +1,35 @@
+{
+  "players_2": {
+    "win_rates": [
+      0.433,
+      0.464
+    ],
+    "avg_length": 813.157,
+    "std_length": 623.8228036477987,
+    "min_length": 9,
+    "max_length": 2000
+  },
+  "players_3": {
+    "win_rates": [
+      0.321,
+      0.288,
+      0.299
+    ],
+    "avg_length": 770.2105,
+    "std_length": 616.8102270469824,
+    "min_length": 16,
+    "max_length": 2000
+  },
+  "players_4": {
+    "win_rates": [
+      0.221,
+      0.2325,
+      0.225,
+      0.237
+    ],
+    "avg_length": 776.9375,
+    "std_length": 606.7189469546422,
+    "min_length": 20,
+    "max_length": 2000
+  }
+}
